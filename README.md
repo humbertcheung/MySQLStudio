@@ -83,7 +83,7 @@ electron-builder.yml     DMG / NSIS / portable 打包配置
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| macOS 13+ | `MySQLStudio-2.0.0-universal.dmg` | Universal（Apple Silicon + Intel），已使用 Developer ID 签名并通过 Apple 公证，双击即可安装 |
+| macOS 13+ | `MySQLStudio-2.0.0-universal.dmg` | Universal（Apple Silicon + Intel），使用 Developer ID 签名；配置公证凭据后构建会附带 Apple 公证票据 |
 | Windows 10/11 x64 | `MySQLStudio-2.0.0-win-x64.exe` | NSIS 安装向导，默认按当前用户安装，无需管理员权限 |
 | Windows 10/11 x64 | `MySQLStudio-2.0.0-portable-x64.exe` | 免安装单文件，双击即用，可放 U 盘 |
 
@@ -147,12 +147,26 @@ npm run dist:win            # Windows x64 NSIS 安装包（可在 macOS 上交�
 npm run dist:win:portable   # Windows x64 免安装单文件
 ```
 
-macOS 签名使用 electron-builder 自动发现的 Developer ID 证书：
+macOS 签名使用 electron-builder 自动发现的 Developer ID 证书。
+
+**公证（notarization）** 需要 Apple 账号凭据。把凭据写在仓库外的 `~/.mysqlstudio-notarize.env`（不会被提交）：
 
 ```bash
-# 公证（需提前执行 xcrun notarytool store-credentials <profile>）
-xcrun notarytool submit release/MySQLStudio-2.0.0-universal.dmg --keychain-profile <profile> --wait
-xcrun stapler staple release/MySQLStudio-2.0.0-universal.dmg
+cat > ~/.mysqlstudio-notarize.env <<'EOF'
+APPLE_ID=<你的 Apple ID 邮箱>
+APPLE_APP_SPECIFIC_PASSWORD=<app 专用密码>
+APPLE_TEAM_ID=HDEN58Z6QL
+EOF
+chmod 600 ~/.mysqlstudio-notarize.env
+```
+
+`npm run dist:mac` 会通过 `scripts/notarize-env.sh` 自动注入这些变量：有凭据则签名后提交公证并 stapler 装订票据，没有则只签名并跳过公证。app 专用密码在 <https://appleid.apple.com> → 「管理 App 专用密码」生成；也可用 App Store Connect API 密钥（`APPLE_API_KEY` / `APPLE_API_KEY_ID` / `APPLE_API_ISSUER`）。
+
+验证公证结果：
+
+```bash
+spctl -a -vv release/mac-universal/MySQLStudio.app          # 应显示 accepted / notarized
+xcrun stapler validate release/mac-universal/MySQLStudio.app  # 应显示 valid
 ```
 
 Windows 签名需提供 `CSC_LINK` / `CSC_KEY_PASSWORD`（PFX 证书），未提供时 electron-builder 会自动跳过签名。
