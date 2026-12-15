@@ -1,3 +1,5 @@
+import { describeColumn, validateCellValue } from './validate.js'
+
 const { app, BrowserWindow, Menu, ipcMain, dialog, shell } = require('electron')
 
 // dev 模式：开启 CDP 调试端口（仅开发用，release 不生效）
@@ -90,6 +92,8 @@ ipcMain.handle('db:connect', async (_e, config) => {
     connectionLimit: 4,
     connectTimeout: 6000,
     dateStrings: true,
+    // JSON 列按原始文本返回，避免被解析成对象后显示成 [object Object]
+    jsonStrings: true,
     multipleStatements: true,
     charset: 'utf8mb4'
   })
@@ -159,10 +163,66 @@ ipcMain.handle('db:views', async (_e, connId, database) => {
   return rows.map((r) => r.name)
 })
 
+// 判断对象是表还是视图（视图字段一律只读）
+async function isViewObject(pool, database, table) {
+  try {
+    const [rows] = await pool.query(
+      `SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`,
+      [database, table]
+    )
+    return rows[0]?.TABLE_TYPE === 'VIEW'
+  } catch {
+    return false
+  }
+}
+
+// 读取列元数据并规整为统一描述符（优先 information_schema，失败回退 SHOW FULL COLUMNS）
+// only = 指定列名时只取该列
+async function describeColumns(pool, database, table, only) {
+  const params = [database, table]
+  let where = 'c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ?'
+  if (only) {
+    where += ' AND c.COLUMN_NAME = ?'
+    params.push(only)
+  }
+  try {
+    const [rows] = await pool.query(
+      `SELECT c.COLUMN_NAME AS name, c.COLUMN_TYPE AS columnType, c.IS_NULLABLE AS isNullable,
+              c.EXTRA AS extra, c.COLUMN_DEFAULT AS defaultValue, c.COLUMN_KEY AS columnKey,
+              c.COLUMN_COMMENT AS comment, t.TABLE_TYPE AS tableType
+       FROM information_schema.COLUMNS c
+       JOIN information_schema.TABLES t
+         ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+       WHERE ${where}
+       ORDER BY c.ORDINAL_POSITION`,
+      params
+    )
+    if (rows.length) {
+      return rows.map((r) => describeColumn({ ...r, isView: r.tableType === 'VIEW' }))
+    }
+  } catch {
+    // 权限不足等场景回退到 SHOW FULL COLUMNS
+  }
+  const [cols] = await pool.query(`SHOW FULL COLUMNS FROM ${qi(database)}.${qi(table)}`)
+  const isView = await isViewObject(pool, database, table)
+  return cols
+    .filter((c) => !only || c.Field === only)
+    .map((c) =>
+      describeColumn({
+        name: c.Field,
+        columnType: c.Type,
+        isNullable: c.Null,
+        extra: c.Extra,
+        defaultValue: c.Default,
+        columnKey: c.Key,
+        comment: c.Comment,
+        isView
+      })
+    )
+}
+
 ipcMain.handle('db:columns', async (_e, connId, database, table) => {
   const { pool } = await getPool(connId)
-  const full = `${qi(database)}.${qi(table)}`
-  const [cols] = await pool.query(`SHOW FULL COLUMNS FROM ${full}`)
   // 外键列集合
   const [fkRows] = await pool.query(
     `SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
@@ -170,14 +230,8 @@ ipcMain.handle('db:columns', async (_e, connId, database, table) => {
     [database, table]
   )
   const fkCols = new Set(fkRows.map((r) => r.COLUMN_NAME))
-  return cols.map((c) => ({
-    name: c.Field,
-    type: c.Type,
-    key: c.Key || '',
-    isPrimary: c.Key === 'PRI',
-    isForeign: fkCols.has(c.Field),
-    nullable: c.Null === 'YES'
-  }))
+  const cols = await describeColumns(pool, database, table)
+  return cols.map((c) => ({ ...c, isForeign: fkCols.has(c.name) }))
 })
 
 ipcMain.handle('db:foreignKeys', async (_e, connId, database, table) => {
@@ -303,15 +357,48 @@ ipcMain.handle('db:selectPage', async (_e, connId, database, table, opts = {}) =
 })
 
 // ============ 数据编辑 ============
+// 入库前先按列元数据做类型 / 长度 / 约束校验，校验不通过直接拒绝写库
 ipcMain.handle('db:updateCell', async (_e, connId, database, table, pkValues, column, value) => {
   const { pool } = await getPool(connId)
   const full = `${qi(database)}.${qi(table)}`
+
+  // 取列的最新元数据（不信任渲染端缓存，避免 DDL 变更后误判）
+  const cols = await describeColumns(pool, database, table, column)
+  const col = cols.find((c) => c.name === column)
+  if (!col) throw new Error(`列不存在：${column}`)
+  if (col.readOnly) throw new Error(col.readOnlyReason)
+
+  const isNull = value === null || value === undefined
+  const check = validateCellValue(col, isNull ? '' : value, isNull)
+  if (!check.ok) throw new Error(check.message)
+
   const where = Object.keys(pkValues).map((k) => `${qi(k)} = ?`).join(' AND ')
-  const [ret] = await pool.query(
-    `UPDATE ${full} SET ${qi(column)} = ? WHERE ${where} LIMIT 1`,
-    [value, ...Object.values(pkValues)]
-  )
-  return { affected: ret.affectedRows }
+  const pkParams = Object.values(pkValues)
+  const sql = isNull
+    ? `UPDATE ${full} SET ${qi(column)} = NULL WHERE ${where} LIMIT 1`
+    : `UPDATE ${full} SET ${qi(column)} = ? WHERE ${where} LIMIT 1`
+  const [ret] = await pool.query(sql, isNull ? pkParams : [check.value, ...pkParams])
+
+  // 回读真实落库值（类型转换 / 补零 / 截断等由 MySQL 决定，保证界面与库一致）
+  let stored = check.value
+  try {
+    const readPk = { ...pkValues }
+    if (Object.prototype.hasOwnProperty.call(readPk, column)) readPk[column] = check.value
+    const readWhere = Object.keys(readPk).map((k) => `${qi(k)} = ?`).join(' AND ')
+    const [rows] = await pool.query(
+      `SELECT ${qi(column)} AS v FROM ${full} WHERE ${readWhere} LIMIT 1`,
+      Object.values(readPk)
+    )
+    if (!rows.length) {
+      throw new Error('目标行不存在或已被删除')
+    }
+    stored = rows[0].v === undefined ? null : rows[0].v
+  } catch (e) {
+    // 回读失败不影响已经成功的更新，仅在确认行不存在时上报
+    if (e instanceof Error && e.message === '目标行不存在或已被删除') throw e
+  }
+
+  return { affected: ret.affectedRows, value: stored }
 })
 
 ipcMain.handle('db:deleteRow', async (_e, connId, database, table, pkValues) => {

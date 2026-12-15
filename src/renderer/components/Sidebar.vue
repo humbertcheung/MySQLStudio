@@ -105,8 +105,8 @@
           </div>
           <!-- 展开的字段树 -->
           <div v-if="isExpanded(t)" class="col-tree">
-            <div v-if="!store.tableColumns[t]" class="col-loading">加载中…</div>
-            <div v-for="c in store.tableColumns[t] || []" :key="c.name" class="col-item">
+            <div v-if="!store.tableColumns[colKey(t)]" class="col-loading">加载中…</div>
+            <div v-for="c in store.tableColumns[colKey(t)] || []" :key="c.name" class="col-item">
               <n-icon
                 v-if="c.isPrimary" :component="Key16Regular" size="12" class="ico-pk" title="主键"
               />
@@ -337,6 +337,11 @@ function isExpanded(name) {
   return store.expandedTables.includes(name)
 }
 
+// 列元数据缓存键：带库名，避免不同库的同名表互相覆盖
+function colKey(name) {
+  return `${store.currentDb}.${name}`
+}
+
 async function toggleExpand(name) {
   const idx = store.expandedTables.indexOf(name)
   if (idx >= 0) {
@@ -344,12 +349,13 @@ async function toggleExpand(name) {
     return
   }
   store.expandedTables.push(name)
-  if (!store.tableColumns[name]) {
+  const key = colKey(name)
+  if (!store.tableColumns[key]) {
     try {
-      store.tableColumns[name] = await window.api.columns(store.connId, store.currentDb, name)
+      store.tableColumns[key] = await window.api.columns(store.connId, store.currentDb, name)
     } catch (e) {
       message.error('加载字段失败：' + e.message)
-      store.tableColumns[name] = []
+      store.tableColumns[key] = []
     }
   }
 }

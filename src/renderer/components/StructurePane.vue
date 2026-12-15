@@ -308,7 +308,7 @@ async function submitCol() {
 
 async function refreshSidebarTree() {
   if (store.expandedTables.includes(store.currentTable)) {
-    store.tableColumns[store.currentTable] = await window.api.columns(store.connId, store.currentDb, store.currentTable)
+    store.tableColumns[`${store.currentDb}.${store.currentTable}`] = await window.api.columns(store.connId, store.currentDb, store.currentTable)
   }
 }
 

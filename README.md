@@ -65,6 +65,7 @@ MySQLStudio 是一个面向日常开发与演示场景的 MySQL 桌面客户端�
 ```
 src/
 ├─ main/index.js         主进程：连接池、全部 IPC handler、窗口
+├─ main/validate.js      列元数据解析 + 单元格取值校验（入库前拦截）
 ├─ preload/index.js      contextBridge 白名单 API（统一清洗 IPC 参数）
 └─ renderer/             Vue 3 渲染层
    ├─ App.vue            标题栏与主题
@@ -99,7 +100,9 @@ electron-builder.yml     DMG / NSIS / portable 打包配置
 
 ### 数据
 - 表数据分页浏览，支持排序、WHERE 条件筛选
-- 双击单元格编辑：失焦后浮出「保存 / 取消」，`NOT NULL` 列空值自动拦截
+- 双击单元格编辑：回车或失焦即入库，`Esc` 放弃；保存失败保留编辑态并提示原因
+- 自增列 / 生成列 / 视图列逻辑上不可改，双击静默无反应（悬停给出原因）
+- 入库前按列元数据校验类型、长度与约束（整数范围、小数位、日期、ENUM/SET、JSON、NOT NULL 等），不通过则拒绝写库并提示
 - 新增行、删除行（基于主键）
 - 当前结果集导出 CSV / JSON / SQL
 - 整库导出：仅结构（schema）或 结构 + 数据（含视图），生成可直接执行的 `.sql`

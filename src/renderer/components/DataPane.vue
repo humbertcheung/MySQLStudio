@@ -73,22 +73,35 @@
               v-for="(v, ci) in row"
               :key="ci"
               class="cell"
-              :class="{ editable: hasPk, editing: isEditing(ri, ci) }"
+              :class="{ editable: canEdit(ci), editing: isEditing(ri, ci), readonly: !canEdit(ci) }"
+              :title="cellTitle(ci)"
               @dblclick="startEdit(ri, ci)"
             >
               <div v-if="isEditing(ri, ci)" class="edit-box">
                 <input
                   ref="editInput"
                   class="cell-input"
-                  :value="editing.value"
-                  @input="editing.value = $event.target.value"
-                  @keydown.enter="commitEdit"
-                  @keydown.esc="cancelEdit"
+                  :class="{ 'is-null': editing.isNull }"
+                  :value="editing.isNull ? '' : editing.value"
+                  :placeholder="editing.isNull ? 'NULL' : ''"
+                  :readonly="editing.isNull"
+                  @input="onInput"
+                  @focus="editing.focused = true"
+                  @keydown.enter.prevent="commitEdit"
+                  @keydown.esc.prevent="cancelEdit"
                   @blur="onEditBlur"
                   autofocus
                 />
-                <!-- 失焦且有变化 → 显示保存/取消 -->
-                <div v-if="editing.pending" class="edit-actions">
+                <button
+                  v-if="colNullable(ci)"
+                  class="null-btn"
+                  :class="{ active: editing.isNull }"
+                  title="设为 NULL / 取消 NULL"
+                  @mousedown.prevent
+                  @click.stop="toggleNull"
+                >NULL</button>
+                <!-- 保存失败时保留编辑态，并给出显式的保存 / 取消 -->
+                <div v-if="editing.dirty && !editing.focused && !editing.saving" class="edit-actions">
                   <button class="save" title="保存到数据库（Enter）" @mousedown.prevent @click.stop="commitEdit">保存</button>
                   <button class="cancel" title="放弃修改（Esc）" @mousedown.prevent @click.stop="cancelEdit">取消</button>
                 </div>
@@ -137,7 +150,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, toRaw, watch } from 'vue'
 import {
   NInput, NButton, NIcon, NDropdown, NTag, NModal, NSelect, useMessage, useDialog
 } from 'naive-ui'
@@ -212,7 +225,7 @@ function colWidth(name) {
   const saved = store.columnWidths[`${store.currentDb}.${store.currentTable}`]
   if (saved && saved[name]) return saved[name]
   // 类型感知：日期时间类默认不小于 176（保证完整显示 "2026-09-16 10:00:28"）
-  const cols = store.tableColumns[store.currentTable]
+  const cols = store.tableColumns[tableKey.value]
   const col = cols?.find((c) => c.name === name)
   const type = String(col?.type || '').toLowerCase()
   if (/^(datetime|timestamp|date|time)\b/.test(type)) return 176
@@ -226,7 +239,7 @@ function colWidth(name) {
 
 // 拖动时的最小宽度：日期时间类 176（保证完整显示），其他 56
 function colMinWidth(name) {
-  const cols = store.tableColumns[store.currentTable]
+  const cols = store.tableColumns[tableKey.value]
   const col = cols?.find((c) => c.name === name)
   const type = String(col?.type || '').toLowerCase()
   if (/^(datetime|timestamp|date|time)\b/.test(type)) return 176
@@ -239,7 +252,7 @@ function thStyle(name) {
 }
 
 function colIcon(name, idx) {
-  const cols = store.tableColumns[store.currentTable]
+  const cols = store.tableColumns[tableKey.value]
   if (!cols) return null
   const c = cols.find((x) => x.name === name)
   if (!c) return null
@@ -300,65 +313,176 @@ async function load(newPage = 0) {
   }
 }
 
-// 内联编辑
+// ============ 内联编辑 ============
+// 编辑器状态：{ ri, ci, colName, value, originalText, originalIsNull, isNull, dirty, saving, failed, pk }
 function isEditing(ri, ci) {
   return editing.value && editing.value.ri === ri && editing.value.ci === ci
 }
 
-function startEdit(ri, ci) {
+// 列元数据（按 db.table 缓存，避免不同库的同名表串数据）
+const colMetaMap = computed(() => {
+  const list = store.tableColumns[tableKey.value] || []
+  return new Map(list.map((c) => [c.name, c]))
+})
+
+function colMeta(ci) {
+  return colMetaMap.value.get(columns.value[ci]) || null
+}
+
+function colNullable(ci) {
+  const m = colMeta(ci)
+  return !!m && m.nullable
+}
+
+// 是否允许编辑：无主键（视图）或列本身逻辑上不可改 → 静默拒绝
+function canEdit(ci) {
+  if (!hasPk.value) return false
+  const m = colMeta(ci)
+  return !!m && !m.readOnly
+}
+
+function cellTitle(ci) {
+  const m = colMeta(ci)
+  if (!m) return ''
+  if (m.readOnly) return m.readOnlyReason
+  return `${m.name} ${m.type}${m.nullable ? '' : ' NOT NULL'}`
+}
+
+// 打开编辑器。逻辑上禁止修改的列（自增 / 生成列 / 视图列）静默无反应
+let editToken = 0
+async function startEdit(ri, ci) {
   if (!hasPk.value) return
-  editing.value = { ri, ci, value: rows.value[ri][ci] ?? '', pending: false }
+  // 已经在编辑这一格：重新聚焦并全选，不重置用户已输入的内容
+  const cur = editing.value
+  if (cur && cur.ri === ri && cur.ci === ci) {
+    nextTick(() => {
+      const el = document.querySelector('.cell-input')
+      el?.focus()
+      el?.select()
+    })
+    return
+  }
+  const token = ++editToken
+  const list = await ensureColumnMeta()
+  if (token !== editToken) return
+  const meta = list?.find((c) => c.name === columns.value[ci])
+  if (!meta || meta.readOnly) return
+
+  const raw = rows.value[ri][ci]
+  const originalIsNull = raw === null || raw === undefined
+  const originalText = originalIsNull ? '' : String(raw)
+  editing.value = {
+    ri,
+    ci,
+    colName: columns.value[ci],
+    value: originalText,
+    originalText,
+    originalIsNull,
+    isNull: originalIsNull,
+    dirty: false,
+    saving: false,
+    failed: false,
+    focused: false,
+    pk: pkOf(rows.value[ri])
+  }
   nextTick(() => {
     const el = document.querySelector('.cell-input')
     el?.focus()
-    el?.select()
+    if (!originalIsNull) el?.select()
   })
 }
 
-// 失焦：有变化 → 进入"待保存"状态，显示保存/取消按钮
-function onEditBlur() {
+function computeDirty(ed) {
+  if (ed.isNull) return !ed.originalIsNull
+  if (ed.originalIsNull) return ed.value !== ''
+  return ed.value !== ed.originalText
+}
+
+function onInput(e) {
   const ed = editing.value
   if (!ed) return
-  const oldVal = rows.value[ed.ri][ed.ci] ?? ''
-  if (ed.value === oldVal) {
-    editing.value = null
-  } else {
-    ed.pending = true
-  }
+  ed.value = e.target.value
+  ed.isNull = false
+  ed.failed = false
+  ed.dirty = computeDirty(ed)
+}
+
+function toggleNull() {
+  const ed = editing.value
+  if (!ed) return
+  ed.isNull = !ed.isNull
+  ed.failed = false
+  ed.dirty = computeDirty(ed)
+  nextTick(() => document.querySelector('.cell-input')?.focus())
 }
 
 function cancelEdit() {
   editing.value = null
 }
 
-async function commitEdit() {
+// 失焦即保存：与「回车」一致的行为
+function onEditBlur() {
   const ed = editing.value
   if (!ed) return
-  const oldVal = rows.value[ed.ri][ed.ci]
-  if (ed.value === (oldVal ?? '')) {
+  ed.focused = false
+  if (ed.saving) return
+  if (!ed.dirty) {
     editing.value = null
     return
   }
+  // 上一次保存失败：保持编辑态，等用户改完回车或点「保存」，不再自动重试
+  if (ed.failed) return
+  commitEdit()
+}
 
-  // 非空校验：NOT NULL 列不允许空值
-  const colName = columns.value[ed.ci]
-  const colMeta = store.tableColumns[store.currentTable]?.find((c) => c.name === colName)
-  if (colMeta && !colMeta.nullable && String(ed.value).trim() === '') {
-    message.error(`列「${colName}」为 NOT NULL，不能保存空值`)
-    return // 保持编辑状态，让用户修改或取消
-  }
+// Electron 会给 IPC 异常包一层前缀，这里剥掉，只保留业务错误信息
+function errorText(e) {
+  const raw = String(e?.message || e || '')
+  return raw
+    .replace(/^Error invoking remote method '[^']*':\s*/i, '')
+    .replace(/^Error:\s*/i, '')
+}
 
-  try {
-    await window.api.updateCell(
-      store.connId, store.currentDb, store.currentTable,
-      pkOf(rows.value[ed.ri]), colName, ed.value
-    )
-    rows.value[ed.ri][ed.ci] = ed.value === '' ? null : ed.value
+async function commitEdit() {
+  const ed = editing.value
+  if (!ed || ed.saving) return
+  if (!ed.dirty) {
     editing.value = null
+    return
+  }
+  ed.saving = true
+  try {
+    const res = await window.api.updateCell(
+      store.connId,
+      store.currentDb,
+      store.currentTable,
+      // 主键快照转成普通对象：contextBridge 无法结构化克隆 reactive Proxy
+      { ...toRaw(ed.pk) },
+      ed.colName,
+      ed.isNull ? null : ed.value
+    )
+    // 回填 MySQL 实际落库的值（类型转换由数据库决定，保证界面与库一致）
+    if (rows.value[ed.ri] && sameRow(rows.value[ed.ri], ed.pk)) {
+      const ci = columns.value.indexOf(ed.colName)
+      if (ci >= 0) rows.value[ed.ri][ci] = res.value
+    }
+    if (editing.value === ed) editing.value = null
     message.success('已保存')
   } catch (e) {
-    message.error('保存失败：' + e.message)
+    ed.saving = false
+    ed.failed = true
+    message.error('保存失败：' + errorText(e))
   }
+}
+
+// 行是否仍是编辑时那一行（编辑期间可能发生刷新）
+function sameRow(row, pk) {
+  const idx = new Map(columns.value.map((c, i) => [c, i]))
+  return Object.entries(pk).every(([k, v]) => {
+    const i = idx.get(k)
+    if (i === undefined) return false
+    return String(row[i] ?? '') === String(v ?? '')
+  })
 }
 
 // 新增
@@ -413,16 +537,23 @@ async function doExport(format) {
 
 watch(tableKey, () => {
   sortCol.value = null; where.value = ''; load(0)
-  ensureColumns()
+  ensureColumnMeta()
 }, { immediate: true })
 
-// 确保字段元信息已加载（让表头图标始终显示，不依赖侧栏字段树展开）
-async function ensureColumns() {
-  if (!store.currentTable) return
-  if (store.tableColumns[store.currentTable]) return
+// 确保字段元信息已加载（表头图标 + 只读判定都依赖它）
+async function ensureColumnMeta() {
+  if (!store.currentTable) return null
+  const key = tableKey.value
+  if (store.tableColumns[key]) return store.tableColumns[key]
   try {
-    store.tableColumns[store.currentTable] = await window.api.columns(store.connId, store.currentDb, store.currentTable)
-  } catch {}
+    const list = await window.api.columns(store.connId, store.currentDb, store.currentTable)
+    // 期间可能已切换表，丢弃过期结果
+    if (tableKey.value !== key) return null
+    store.tableColumns[key] = list
+    return list
+  } catch {
+    return null
+  }
 }
 </script>
 
@@ -484,11 +615,13 @@ async function ensureColumns() {
 .chk-col input[type='checkbox'] { margin: 0; vertical-align: middle; }
 .tbl th.chk-col { z-index: 3; background: var(--bg-surface-raised); }
 .cell.editable { cursor: cell; }
+.cell.readonly { cursor: default; }
 .cell.editing { overflow: visible; max-width: none; }
 .null-cell { color: var(--text-tertiary); font-style: italic; opacity: 0.7; }
-.edit-box { position: relative; display: flex; align-items: center; min-width: 0; }
+.edit-box { position: relative; display: flex; align-items: center; min-width: 0; gap: 4px; }
 .cell-input {
   width: 100%;
+  min-width: 0;
   background: var(--bg-page);
   border: 1px solid var(--accent-solid);
   border-radius: 4px;
@@ -497,6 +630,31 @@ async function ensureColumns() {
   font-size: 12.5px;
   padding: 2px 6px;
   outline: none;
+}
+.cell-input.is-null {
+  color: var(--text-tertiary);
+  font-style: italic;
+  background: var(--bg-hover);
+}
+/* NULL 开关 */
+.null-btn {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-family: var(--font-ui);
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: opacity .12s;
+}
+.null-btn:hover { opacity: .85; }
+.null-btn.active {
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
+  color: #fff;
 }
 /* 失焦后的保存/取消浮层 */
 .edit-actions {
