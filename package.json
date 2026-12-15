@@ -1,6 +1,6 @@
 {
   "name": "mysql-studio-web",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "MySQL Studio - a beautiful MySQL GUI client",
   "main": "out/main/index.js",
   "author": "Humbert Cheung",

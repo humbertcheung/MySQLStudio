@@ -9,7 +9,7 @@ MySQLStudio 安装说明
 
 安装步骤
 --------
-1. 双击 MySQLStudio-2.0.0-universal.dmg
+1. 双击 MySQLStudio-2.0.1-universal.dmg
 2. 在弹出的窗口里，把 MySQLStudio 图标拖到右侧的 Applications 文件夹
 3. 打开「访达 → 应用程序」，双击 MySQLStudio 启动
 

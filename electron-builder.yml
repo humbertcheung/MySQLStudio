@@ -43,8 +43,9 @@ nsis:
   runAfterFinish: true
 portable:
   artifactName: MySQLStudio-${version}-portable-${arch}.${ext}
-  # 固定解包目录：同一版本重复启动直接复用，避免每次解压 500MB+
-  unpackDirName: MySQLStudio-2.0.0
+  # 解包目录随版本走：同一版本重复启动直接复用，避免每次解压 500MB+
+  # （换版本时目录名不同，避免复用旧版二进制）
+  unpackDirName: MySQLStudio-2.0.1
   requestExecutionLevel: user
 dmg:
   title: MySQLStudio ${version}

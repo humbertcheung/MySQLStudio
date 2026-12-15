@@ -83,9 +83,9 @@ electron-builder.yml     DMG / NSIS / portable 打包配置
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| macOS 13+ | `MySQLStudio-2.0.0-universal.dmg` | Universal（Apple Silicon + Intel），使用 Developer ID 签名；配置公证凭据后构建会附带 Apple 公证票据 |
-| Windows 10/11 x64 | `MySQLStudio-2.0.0-win-x64.exe` | NSIS 安装向导，默认按当前用户安装，无需管理员权限 |
-| Windows 10/11 x64 | `MySQLStudio-2.0.0-portable-x64.exe` | 免安装单文件，双击即用，可放 U 盘 |
+| macOS 13+ | `MySQLStudio-2.0.1-universal.dmg` | Universal（Apple Silicon + Intel），使用 Developer ID 签名；配置公证凭据后构建会附带 Apple 公证票据 |
+| Windows 10/11 x64 | `MySQLStudio-2.0.1-win-x64.exe` | NSIS 安装向导，默认按当前用户安装，无需管理员权限 |
+| Windows 10/11 x64 | `MySQLStudio-2.0.1-portable-x64.exe` | 免安装单文件，双击即用，可放 U 盘 |
 
 **Windows 首次运行提示**：安装包未购买 Windows 代码签名证书，SmartScreen 会显示「Windows 已保护你的电脑」——点「更多信息 → 仍要运行」即可，这不是病毒。
 
